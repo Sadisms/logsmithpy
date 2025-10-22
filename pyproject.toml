@@ -1,0 +1,10 @@
+[project]
+name = "logsmithpy"
+version = "0.1.0"
+description = "Lightweight Python logging utility with environment tagging and structured extra fields"
+requires-python = ">=3.10"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
