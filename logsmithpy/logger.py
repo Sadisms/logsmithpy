@@ -2,39 +2,90 @@ import json
 import logging
 import sys
 import threading
-from typing import Optional, List
+import warnings
+from datetime import datetime, timezone
+from typing import Any, Literal
 
-_loggers = {}
+_loggers: dict[str, logging.Logger] = {}
+_logger_configs: dict[str, tuple] = {}
 _lock = threading.Lock()
+
+_DEFAULT_FORMAT = "[%(asctime)s][%(name)s][%(levelname)s][%(environment)s] %(message)s"
+_DEFAULT_DATE_FORMAT = "%m/%d/%Y %H:%M:%S"
+
+# Standard LogRecord attributes — anything else on a record is user-supplied extra.
+_RESERVED_RECORD_FIELDS = frozenset((
+    "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
+    "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
+    "created", "msecs", "relativeCreated", "thread", "threadName",
+    "processName", "process", "taskName", "message", "asctime", "environment",
+))
 
 
 class EnvironmentFilter(logging.Filter):
-    def __init__(self, environment: str):
+    def __init__(self, environment: str) -> None:
         super().__init__()
         self.environment = environment
 
-    def filter(self, record):
+    def filter(self, record: logging.LogRecord) -> bool:
         record.environment = self.environment
         return True
 
 
 class ConsoleFormatterWithExtra(logging.Formatter):
-    def __init__(self, fmt=None, datefmt=None, style='%', allowed_fields=None):
+    def __init__(
+        self,
+        fmt: str | None = None,
+        datefmt: str | None = None,
+        style: str = "%",
+        allowed_fields: list[str] | None = None,
+    ) -> None:
         super().__init__(fmt, datefmt, style)
-        self.allowed_fields = allowed_fields if allowed_fields is not None else ['raw_json']
-    
-    def format(self, record):
+        self.allowed_fields = allowed_fields if allowed_fields is not None else ["raw_json"]
+
+    def format(self, record: logging.LogRecord) -> str:
         base_msg = super().format(record)
-        
+
         extra_fields = {
             k: v for k, v in record.__dict__.items()
             if k in self.allowed_fields
         }
-        
-        if extra_fields:
-            extra_str = ' '.join(f'{k}={v}' for k, v in extra_fields.items())
-            return f"{base_msg} | {extra_str}"
-        return base_msg
+        if not extra_fields:
+            return base_msg
+
+        extra_str = " ".join(f"{k}={v}" for k, v in extra_fields.items())
+        return f"{base_msg} | {extra_str}"
+
+
+class JsonFormatter(logging.Formatter):
+    """Render each record as a single-line JSON object (ISO-8601 UTC timestamp)."""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        dt = datetime.fromtimestamp(record.created, tz=timezone.utc)
+        if datefmt:
+            return dt.strftime(datefmt)
+        # ISO 8601 UTC with millis — sortable and parseable by log ingestors
+        return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "time": self.formatTime(record, self.datefmt),
+            "level": record.levelname,
+            "name": record.name,
+            "environment": getattr(record, "environment", None),
+            "message": record.getMessage(),
+        }
+
+        for key, value in record.__dict__.items():
+            if key not in _RESERVED_RECORD_FIELDS:
+                payload[key] = value
+
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            payload["stack_info"] = self.formatStack(record.stack_info)
+
+        return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def setup_logger(
@@ -42,61 +93,98 @@ def setup_logger(
     level: int = logging.INFO,
     enable_stdout: bool = True,
     environment: str = "production",
-    stdout_extra_fields: Optional[List[str]] = None,
-    format: str = "[%(asctime)s][%(name)s][%(levelname)s][%(environment)s] %(message)s",
-    date_format: str = "%m/%d/%Y %H:%M:%S",
+    stdout_extra_fields: list[str] | None = None,
+    format: str = _DEFAULT_FORMAT,
+    date_format: str = _DEFAULT_DATE_FORMAT,
+    output_format: Literal["text", "json"] = "text",
 ) -> logging.Logger:
+    """Create (or return the cached) logger named ``name``.
+
+    Idempotent per name: repeated calls with identical parameters return the
+    same logger; calling again with different parameters raises ``ValueError``.
+    In ``json`` mode the timestamp is ISO-8601 UTC and the text-only parameters
+    (``format``, ``date_format``, ``stdout_extra_fields``) are ignored.
+    """
+    if output_format not in ("text", "json"):
+        raise ValueError(f"output_format must be 'text' or 'json', got {output_format!r}")
+
+    if output_format == "json":
+        ignored = [
+            param for param, changed in (
+                ("stdout_extra_fields", stdout_extra_fields is not None),
+                ("format", format != _DEFAULT_FORMAT),
+                ("date_format", date_format != _DEFAULT_DATE_FORMAT),
+            ) if changed
+        ]
+        if ignored:
+            warnings.warn(f"{ignored} ignored when output_format='json'", stacklevel=2)
+
+    config = (
+        level, enable_stdout, environment,
+        tuple(stdout_extra_fields) if stdout_extra_fields is not None else None,
+        format, date_format, output_format,
+    )
+
     with _lock:
-        if name in _loggers:
-            return _loggers[name]
+        cached = _loggers.get(name)
+        if cached is not None:
+            if _logger_configs.get(name) != config:
+                raise ValueError(
+                    f"logger {name!r} already configured with different parameters"
+                )
+            return cached
 
         logger = logging.getLogger(name)
         logger.setLevel(level)
         logger.propagate = False
+        logger.handlers.clear()
+        logger.filters.clear()
 
-        if logger.hasHandlers():
-            logger.handlers.clear()
-
-        env_filter = EnvironmentFilter(environment)
-        logger.addFilter(env_filter)
+        logger.addFilter(EnvironmentFilter(environment))
 
         if enable_stdout:
-            console_handler = logging.StreamHandler(sys.stdout)
-            console_handler.setLevel(level)
-            console_formatter = ConsoleFormatterWithExtra(
-                fmt=format,
-                datefmt=date_format,
-                allowed_fields=(
-                    stdout_extra_fields 
-                    if stdout_extra_fields is not None else 
-                    ['raw_json']
-                ),
-            )
-            console_handler.setFormatter(console_formatter)
-            logger.addHandler(console_handler)
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setLevel(level)
+            if output_format == "json":
+                handler.setFormatter(JsonFormatter())
+            else:
+                handler.setFormatter(ConsoleFormatterWithExtra(
+                    fmt=format,
+                    datefmt=date_format,
+                    allowed_fields=stdout_extra_fields,
+                ))
+            logger.addHandler(handler)
 
         _loggers[name] = logger
+        _logger_configs[name] = config
         return logger
 
 
 def get_logger(name: str) -> logging.Logger:
+    """Return the cached logger for ``name``, creating a default one if absent."""
     with _lock:
-        if name in _loggers:
-            return _loggers[name]
+        cached = _loggers.get(name)
+    if cached is not None:
+        return cached
     return setup_logger(name)
 
 
-def truncate_large_data(obj, max_len=100):
+def truncate_large_data(obj: Any, max_len: int = 100) -> Any:
     if isinstance(obj, dict):
         return {k: truncate_large_data(v, max_len) for k, v in obj.items()}
-    elif isinstance(obj, list):
+    if isinstance(obj, list):
         return [truncate_large_data(item, max_len) for item in obj]
-    elif isinstance(obj, str) and len(obj) > max_len:
+    if isinstance(obj, str) and len(obj) > max_len:
         return f"<truncated: {len(obj)} chars>"
     return obj
 
 
-def get_extra_from_json(data: dict, max_len: int = 100, key: str = "raw_json") -> dict:
+def get_extra_from_json(data: dict, max_len: int = 100, key: str = "raw_json") -> dict[str, str]:
+    """Pack ``data`` as a pretty JSON string under ``key`` for text-mode logging.
+
+    Intended for text output; in json mode pass the dict directly via ``extra``
+    to avoid double-encoding.
+    """
     return {
         key: json.dumps(truncate_large_data(data, max_len), ensure_ascii=False, indent=2),
     }
