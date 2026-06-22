@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import warnings
 
 import pytest
 
@@ -8,6 +9,7 @@ from logsmithpy import (
     get_extra_from_json,
     get_logger,
     setup_logger,
+    setup_root_logger,
     truncate_large_data,
 )
 
@@ -71,6 +73,51 @@ def test_get_logger_creates_default_and_caches():
     log = get_logger("fresh")
     assert isinstance(log, logging.Logger)
     assert get_logger("fresh") is log
+
+
+def test_root_captures_third_party_logger(capsys):
+    setup_root_logger(environment="dev")
+    logging.getLogger("some.third.party").warning("from a lib")
+    out = capsys.readouterr().out
+    assert "[some.third.party]" in out
+    assert "[dev]" in out
+    assert "from a lib" in out
+
+
+def test_root_injects_environment_on_propagated_records(capsys):
+    # The filter must live on the handler, not the logger, or propagated
+    # records arrive without the `environment` attribute and the formatter
+    # blows up with KeyError.
+    setup_root_logger(environment="staging", output_format="json")
+    logging.getLogger("propagated.child").error("oops")
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["environment"] == "staging"
+    assert payload["name"] == "propagated.child"
+
+
+def test_root_quiet_suppresses_noisy_logger(capsys):
+    setup_root_logger(quiet={"noisy": logging.ERROR})
+    noisy = logging.getLogger("noisy")
+    noisy.info("should be silenced")
+    noisy.error("should pass")
+    out = capsys.readouterr().out
+    assert "should be silenced" not in out
+    assert "should pass" in out
+
+
+def test_root_reconfigure_does_not_duplicate_handlers(capsys):
+    setup_root_logger(environment="dev")
+    setup_root_logger(environment="dev")
+    logging.getLogger("once").warning("single")
+    out = capsys.readouterr().out
+    assert out.count("single") == 1
+
+
+def test_root_captures_warnings(capsys):
+    setup_root_logger(capture_warnings=True)
+    warnings.warn("deprecated thing", UserWarning)
+    out = capsys.readouterr().out
+    assert "deprecated thing" in out
 
 
 def test_truncate_large_data_nested():

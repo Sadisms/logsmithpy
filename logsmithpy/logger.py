@@ -88,6 +88,40 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+def _warn_if_text_params_ignored(
+    output_format: str,
+    stdout_extra_fields: list[str] | None,
+    format: str,
+    date_format: str,
+) -> None:
+    if output_format != "json":
+        return
+    ignored = [
+        param for param, changed in (
+            ("stdout_extra_fields", stdout_extra_fields is not None),
+            ("format", format != _DEFAULT_FORMAT),
+            ("date_format", date_format != _DEFAULT_DATE_FORMAT),
+        ) if changed
+    ]
+    if ignored:
+        warnings.warn(f"{ignored} ignored when output_format='json'", stacklevel=3)
+
+
+def _build_formatter(
+    output_format: str,
+    format: str,
+    date_format: str,
+    stdout_extra_fields: list[str] | None,
+) -> logging.Formatter:
+    if output_format == "json":
+        return JsonFormatter()
+    return ConsoleFormatterWithExtra(
+        fmt=format,
+        datefmt=date_format,
+        allowed_fields=stdout_extra_fields,
+    )
+
+
 def setup_logger(
     name: str,
     level: int = logging.INFO,
@@ -108,16 +142,7 @@ def setup_logger(
     if output_format not in ("text", "json"):
         raise ValueError(f"output_format must be 'text' or 'json', got {output_format!r}")
 
-    if output_format == "json":
-        ignored = [
-            param for param, changed in (
-                ("stdout_extra_fields", stdout_extra_fields is not None),
-                ("format", format != _DEFAULT_FORMAT),
-                ("date_format", date_format != _DEFAULT_DATE_FORMAT),
-            ) if changed
-        ]
-        if ignored:
-            warnings.warn(f"{ignored} ignored when output_format='json'", stacklevel=2)
+    _warn_if_text_params_ignored(output_format, stdout_extra_fields, format, date_format)
 
     config = (
         level, enable_stdout, environment,
@@ -145,14 +170,7 @@ def setup_logger(
         if enable_stdout:
             handler = logging.StreamHandler(sys.stdout)
             handler.setLevel(level)
-            if output_format == "json":
-                handler.setFormatter(JsonFormatter())
-            else:
-                handler.setFormatter(ConsoleFormatterWithExtra(
-                    fmt=format,
-                    datefmt=date_format,
-                    allowed_fields=stdout_extra_fields,
-                ))
+            handler.setFormatter(_build_formatter(output_format, format, date_format, stdout_extra_fields))
             logger.addHandler(handler)
 
         _loggers[name] = logger
@@ -167,6 +185,50 @@ def get_logger(name: str) -> logging.Logger:
     if cached is not None:
         return cached
     return setup_logger(name)
+
+
+def setup_root_logger(
+    level: int = logging.INFO,
+    enable_stdout: bool = True,
+    environment: str = "production",
+    stdout_extra_fields: list[str] | None = None,
+    format: str = _DEFAULT_FORMAT,
+    date_format: str = _DEFAULT_DATE_FORMAT,
+    output_format: Literal["text", "json"] = "text",
+    quiet: dict[str, int] | None = None,
+    capture_warnings: bool = True,
+) -> logging.Logger:
+    """Route every propagating logger (incl. third-party) through one handler.
+
+    Configures the root logger, so any logger left at the default
+    ``propagate=True`` flows here. The environment filter is attached to the
+    handler, not the logger, because a logger's own filters are skipped for
+    records propagated up from its children. ``quiet`` raises the level of
+    named (usually noisy) loggers before they reach root. Repeated calls
+    reconfigure cleanly rather than stacking handlers.
+    """
+    if output_format not in ("text", "json"):
+        raise ValueError(f"output_format must be 'text' or 'json', got {output_format!r}")
+
+    _warn_if_text_params_ignored(output_format, stdout_extra_fields, format, date_format)
+
+    with _lock:
+        root = logging.getLogger()
+        root.setLevel(level)
+        root.handlers.clear()
+
+        if enable_stdout:
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setLevel(level)
+            handler.addFilter(EnvironmentFilter(environment))
+            handler.setFormatter(_build_formatter(output_format, format, date_format, stdout_extra_fields))
+            root.addHandler(handler)
+
+        for noisy_name, noisy_level in (quiet or {}).items():
+            logging.getLogger(noisy_name).setLevel(noisy_level)
+
+        logging.captureWarnings(capture_warnings)
+        return root
 
 
 def truncate_large_data(obj: Any, max_len: int = 100) -> Any:
