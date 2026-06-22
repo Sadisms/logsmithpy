@@ -53,8 +53,16 @@ class ConsoleFormatterWithExtra(logging.Formatter):
         if not extra_fields:
             return base_msg
 
-        extra_str = " ".join(f"{k}={v}" for k, v in extra_fields.items())
+        extra_str = " ".join(f"{k}={self._render(v)}" for k, v in extra_fields.items())
         return f"{base_msg} | {extra_str}"
+
+    @staticmethod
+    def _render(value: Any) -> str:
+        # dict/list render as compact JSON so text logs carry the same structured
+        # payload json mode nests — keeps both formats greppable and consistent.
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, default=str)
+        return str(value)
 
 
 class JsonFormatter(logging.Formatter):
@@ -241,12 +249,10 @@ def truncate_large_data(obj: Any, max_len: int = 100) -> Any:
     return obj
 
 
-def get_extra_from_json(data: dict, max_len: int = 100, key: str = "raw_json") -> dict[str, str]:
-    """Pack ``data`` as a pretty JSON string under ``key`` for text-mode logging.
+def get_extra_from_json(data: dict, max_len: int = 100, key: str = "raw_json") -> dict[str, Any]:
+    """Pack ``data`` (length-truncated) under ``key`` for structured logging.
 
-    Intended for text output; in json mode pass the dict directly via ``extra``
-    to avoid double-encoding.
+    Returns the raw dict; the active formatter renders it — nested JSON in json
+    mode, compact JSON in text mode — so the same call works in both formats.
     """
-    return {
-        key: json.dumps(truncate_large_data(data, max_len), ensure_ascii=False, indent=2),
-    }
+    return {key: truncate_large_data(data, max_len)}

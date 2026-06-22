@@ -22,7 +22,28 @@ def test_text_format_appends_extra(capsys):
     out = capsys.readouterr().out
     assert "[text-svc]" in out
     assert "[dev]" in out
-    assert "raw_json=" in out
+    assert 'raw_json={"user": "bob"}' in out
+
+
+def test_text_format_renders_dict_extra_as_json(capsys):
+    log = setup_logger("text-dict", environment="dev", stdout_extra_fields=["payload"])
+    log.info("hello", extra={"payload": {"a": 1, "b": [2, 3]}})
+    out = capsys.readouterr().out
+    assert 'payload={"a": 1, "b": [2, 3]}' in out
+
+
+def test_json_format_nests_helper_payload(capsys):
+    log = setup_logger("json-helper", environment="dev", output_format="json")
+    log.info("hello", extra=get_extra_from_json({"user": "bob"}))
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["raw_json"] == {"user": "bob"}
+
+
+def test_helper_truncates_long_values(capsys):
+    log = setup_logger("trunc-svc", environment="dev", output_format="json")
+    log.info("hello", extra=get_extra_from_json({"x": "a" * 200}))
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["raw_json"]["x"] == "<truncated: 200 chars>"
 
 
 def test_json_format_payload(capsys):
